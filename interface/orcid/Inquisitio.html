@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://pub.orcid.org; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>PortusInquisitio™ • Bibliography and ORCID</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;background:#f6f3ec;color:#10263d;max-width:46rem;padding:1.2rem;font:1rem/1.5 system-ui}
+h1,h2{font-family:Georgia,serif;line-height:1.15}h1{font-size:2rem;margin:.6rem 0}
+header{border-top:5px solid #bc8023;padding-top:1rem}header b{letter-spacing:.08em}
+section,details{margin:1rem 0;padding:1rem;background:white;border:1px solid #d6d8d8;border-radius:.6rem;overflow-wrap:anywhere}
+[hidden]{display:none!important}label{display:block;font-weight:600;margin-top:1rem}input,button,select{font:inherit;max-width:100%;padding:.65rem;margin:.3rem 0;border:1px solid #637689;border-radius:.4rem;background:white;color:inherit}
+input{width:100%}button{background:#114f76;color:white;border:none;cursor:pointer;padding:.8rem 1.1rem}button:disabled{background:#58697a;cursor:default}
+small{display:block;color:#394f62}summary{cursor:pointer;font-weight:600}#status{font-weight:bold;overflow-wrap:anywhere}
+li{margin-bottom:.65rem}ul{padding-left:1.3rem}#restore{background:#f6f3ec;border-bottom:2px solid #bc8023;padding:.5rem}
+</style>
+<header><b>PortusInquisitio™</b><h1>Bibliography and ORCID</h1>
+Compare records and carry an examination forward. Files stay on this device.
+A live check sends the public iD to ORCID. All file comparisons run locally.</header>
+<section>
+<h2>1 · Return to a review</h2>
+<label for="prior">Earlier receipt, if available</label><input id="prior" type="file" accept=".json">
+<div id="restore" hidden></div>
+<small>Open a saved review here or leave this empty to begin. Keep the original receipt alongside its source files.</small>
+</section>
+<section>
+<h2>2 · Select the materials</h2>
+<label for="question">Purpose of this inquiry</label>
+<input id="question" maxlength="300" value="Compare bibliographic records with public works">
+<label id="again" hidden><input style="width:auto" type="checkbox" id="reuse"> Reuse the saved bibliography entries</label>
+<div id="newfiles">
+<label for="bib">Research bibliographies (.bib)</label>
+<input type="file" multiple id="bib" accept=".bib">
+<small>Choose one or more files. You can add another folder in a second selection.</small>
+<ul id="selected"></ul><button id="clear" type="button" hidden>Clear selection</button></div>
+<label for="mode">ORCID source</label>
+<select id="mode">
+<option value="file">Saved works JSON or BibTeX export</option>
+<option value="live">Read public works once</option>
+<option value="prior">Reuse earlier observation offline</option>
+</select>
+<div id="offline"><label for="works">ORCID export (.bib) or API response (.json)</label>
+<input type="file" id="works" accept=".bib,.json"></div>
+<div id="online" hidden><p>For individual non-commercial use under ORCID’s Public API terms. No sign-in or automatic updates.</p></div>
+<label for="identity">ORCID iD</label><input id="identity" placeholder="0000-0000-0000-0000" autocomplete="off" maxlength="48">
+<small>Required for a live check and for a BibTeX export. A JSON response identifies its own record.</small>
+</section>
+<button id="run">Compare records</button>
+<p id="status" role="status"></p>
+<section id="report" hidden>
+<h2>3 · Examination</h2><div id="overview"></div>
+<button id="save">Save private receipt</button>
+<small>Includes the selected titles, source labels, identifiers, observations and findings. Keep this file private.</small>
+<div id="details"></div>
+</section>
+<script>
+'use strict';
+const VERSION = 'inquisitio.orcid/1';
+const limit = 8 * 1024 * 1024;
+function check(ok, message) { if (!ok) throw new Error(message); }
+async function digest(data) {
+  check(globalThis.crypto?.subtle,'Open this file in a browser supporting Web Crypto.');
+  const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+  const hash = await crypto.subtle.digest('SHA-256',bytes);
+  return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2,'0')).join('');
+}
+function identity(value) {
+  const id = value.trim().replace(/^https:\/\/orcid\.org\//i,'').toUpperCase();
+  check(/^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/.test(id),'Enter a complete ORCID iD.');
+  const digits = id.replaceAll('-','');
+  let sum=0;
+  for (const c of digits.slice(0,15)) sum=(sum+Number(c))*2;
+  check('0123456789X'[(12-sum%11)%11]===digits[15],'Check the last character of the ORCID iD.');
+  return id;
+}
+const endpoint = id => 'https://pub.orcid.org/v3.0/'+identity(id)+'/works';
+const norm = s => s.normalize('NFC').replace(/[{}]/g,'').replace(/\s+/gu,' ').trim().toLowerCase();
+const doi = s => String(s||'').trim().replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)/i,'').toLowerCase();
+
+// Read literal BibTeX values. Preserve repeated keys, reject ambiguous syntax.
+function bibliography(raw) {
+  const text=raw.replace(/\0+$/,'');
+  const warnings=raw===text ? [] : ['Trailing NUL padding excluded from parsing.'];
+  check(!text.includes('\0'),'Embedded NUL in bibliography. Inspect the original.');
+  let i=0;
+  const rows=[],held=[];
+  function expect(ok) { check(ok,'Unsupported or incomplete BibTeX near line '+text.slice(0,i).split('\n').length+'.'); }
+  function skip() {
+    while(i<text.length) {
+      if (/\s/.test(text[i])) i++;
+      else if(text[i]==='%') { while(i<text.length && text[i]!=='\n') i++; }
+      else break;
+    }
+  }
+  function token(pattern) {
+    pattern.lastIndex=i;
+    const result=pattern.exec(text);
+    expect(result);
+    i=pattern.lastIndex;
+    return result[0];
+  }
+  function value() {
+    const open=text[i];
+    if(open!=='{' && open!=='"') return token(/[^\s,})#]+/y);
+    const start=++i;
+    let depth=0;
+    while(i<text.length) {
+      const c=text[i++];
+      if(c==='\\') {i++; continue;}
+      if(!depth && c===(open==='{'?'}':'"')) return text.slice(start,i-1).trim();
+      if(c==='{') depth++;
+      if(c==='}') depth--;
+      expect(depth>=0);
+    }
+    expect(false);
+  }
+  skip();
+  while(i<text.length) {
+    expect(text[i++]==='@');
+    const type=token(/[a-zA-Z_-]+/y).toLowerCase();
+    skip();
+    if(['comment','preamble','string'].includes(type)) {
+      expect(text[i]==='{'); value(); skip();
+      warnings.push('Skipped @'+type+' directive. Macros are not expanded.');
+      continue;
+    }
+    const open=text[i++];
+    expect(open==='{' || open==='(');
+    const end=open==='{'?'}':')';
+    skip();
+    const key=token(/[^,\s{}()]+/y);
+    skip(); expect(text[i++]===','); skip();
+    const start=i;
+    try {
+      const fields=Object.create(null);
+      while(i<text.length && text[i]!==end) {
+        const name=token(/[\w:.-]+/y).toLowerCase();
+        expect(!(name in fields));
+        skip(); expect(text[i++]==='='); skip();
+        fields[name]=value(); skip();
+        if(text[i]===',') {i++; skip();} else expect(text[i]===end);
+      }
+      expect(text[i++]===end); skip();
+      const title=fields.title||'';
+      const year=fields.year || (fields.date||'').match(/^-?\d{1,4}/)?.[0] || '';
+      const hold=/placeholder|internal |verify|not for external|orientation.only/i.test(fields.note||'');
+      rows.push({key,type,title,year,doi:doi(fields.doi),author:fields.author||'',hold});
+    } catch (error) {
+      // Resume only at an entry boundary. Never synthesize missing metadata.
+      const boundary=/^@[a-zA-Z_-]+\s*[{(]/gm;
+      boundary.lastIndex=start;
+      const next=boundary.exec(text);
+      const line=text.slice(0,start).split('\n').length;
+      held.push({key,line,reason:error.message});
+      warnings.push('Held '+key+' at line '+line+'. '+error.message);
+      i=next ? next.index : text.length;
+      skip();
+    }
+  }
+  check(rows.length,'No BibTeX entries found.');
+  check(rows.length<=5000,'Select a smaller bibliography.');
+  return {rows,warnings,held};
+}
+
+function publicWorks(data, requested) {
+  const id=identity((data.path||'').split('/')[1]||'');
+  check(data.path==='/'+id+'/works' && (!requested || id===identity(requested)),
+        'ORCID record does not match the requested iD.');
+  check(Array.isArray(data.group),'Expected the ORCID v3.0 works response.');
+  const rows=[], seen=new Set();
+  for(const group of data.group) {
+    const list=group['work-summary'];
+    check(Array.isArray(list)&&list.length,'Incomplete ORCID work group.');
+    for(const work of list) {
+      const code=work['put-code'];
+      check(Number.isSafeInteger(code)&&code>0&&!seen.has(code)&&work.visibility==='PUBLIC'
+            &&work.path==='/'+id+'/work/'+code,'Unexpected, duplicate or non-public ORCID item.');
+      seen.add(code);
+      const title=work.title?.title?.value;
+      check(typeof title==='string'&&title.trim(),'Missing work title.');
+      const ids=work['external-ids']?.['external-id']||[];
+      const dois=[...new Set(ids.filter(v=>v['external-id-type']==='doi'&&
+        v['external-id-relationship']==='SELF').map(v=>doi(v['external-id-value'])).filter(Boolean))];
+      const source=work.source||{};
+      rows.push({key:String(code),title,year:String(work['publication-date']?.year?.value||''),
+        doi:dois.length===1?dois[0]:'',dois,type:work.type||'',source:source['source-name']?.value||'',
+        origin:source['source-client-id']?.uri||source['source-orcid']?.uri||'',
+        modified:work['last-modified-date']?.value??null,
+        group:list.map(w=>w['put-code']).sort((a,b)=>a-b).join(',')});
+    }
+  }
+  return {id,groups:data.group.length,modified:data['last-modified-date']?.value??null,rows};
+}
+function compare(sources, observation) {
+  const keys=new Map(), results=[];
+  for(const src of sources) for(const row of src.rows) {
+    const list=keys.get(row.key)||[];
+    list.push(row); keys.set(row.key,list);
+  }
+  for(const src of sources) for(const row of src.rows) {
+    const flags=[], matches=[];
+    const sameKey=keys.get(row.key);
+    if(sameKey.some(x=>norm(x.title)!==norm(row.title)||x.year!==row.year||
+      (x.doi&&row.doi&&x.doi!==row.doi))) flags.push('Key conflict');
+    if(sameKey.length>1&&src.rows.filter(x=>x.key===row.key).length>1) flags.push('Repeated key in file');
+    if(row.hold) flags.push('Review source note');
+    if(!row.title||!row.year) flags.push('Missing title or year');
+    for(const work of observation.rows) {
+      const title=norm(row.title)!==''&&norm(row.title)===norm(work.title);
+      const year=row.year!==''&&row.year===work.year;
+      const equal=!!row.doi&&row.doi===work.doi;
+      if(!equal&&!title) continue;
+      if(work.dois?.length>1) flags.push('Multiple work DOIs');
+      if(title&&row.doi&&work.doi&&!equal) flags.push('Different DOI');
+      if(equal&&(!title||!year)) flags.push('DOI metadata differs');
+      if(title&&!year) flags.push('Check year');
+      matches.push({key:work.key,basis:equal?'DOI':year?'Title and year':'Title only'});
+    }
+    if(matches.length>1) flags.push('Multiple candidates');
+    results.push({file:src.label,key:row.key,title:row.title,year:row.year,matches,
+      flags:[...new Set(flags)],status:flags.length?'Review':matches.length?'Correspondence':'No match observed'});
+  }
+  return results;
+}
+function changes(before,after) {
+  const first=before.observation, next=after.observation;
+  check(first.id===next.id,'Earlier receipt belongs to a different ORCID iD.');
+  const report=[];
+  for(const src of after.sources) {
+    const old=before.sources.find(x=>x.sha256===src.sha256);
+    if(after.bibliographyMode!=='receipt') report.push(src.label+(old?' · same bytes as '+old.label:' · new or changed input'));
+  }
+  for(const old of before.sources) {
+    if(!after.sources.some(s=>s.sha256===old.sha256))
+      report.push(old.label+' · prior file bytes absent from this selection');
+  }
+  if(after.mode==='prior') return report;
+  if(first.format!==next.format) {
+    report.push('Different ORCID formats. Item changes were not inferred.');
+    return report;
+  }
+  if(first.sha256===next.sha256) return [...report,'Same ORCID input bytes.'];
+  const index=new Map(first.rows.map(w=>[w.key,w]));
+  if(index.size!==first.rows.length||new Set(next.rows.map(w=>w.key)).size!==next.rows.length)
+    return [...report,'Repeated ORCID export keys. Item changes unresolved.'];
+  report.push('ORCID bytes changed. Comparing recorded fields by '+(first.format==='json'?'put code.':'export key. Keys may change.'));
+  const count=report.length;
+  for(const work of next.rows) {
+    const old=index.get(work.key);
+    if(!old) report.push('Newly observed · '+work.title);
+    else if(JSON.stringify(old)!==JSON.stringify(work)) {
+      report.push('Changed · '+work.key+' · '+work.title+' ('+
+        Object.keys(work).filter(k=>JSON.stringify(old[k])!==JSON.stringify(work[k])).join(', ')+')');
+    }
+    index.delete(work.key);
+  }
+  for(const old of index.values()) report.push('No longer observed · '+old.title);
+  if(count===report.length) report.push('No item-level differences in the recorded fields.');
+  return report;
+}
+async function seal(body) {return {body,sha256:await digest(JSON.stringify(body))};}
+async function recover(raw) {
+  const {body,sha256}=JSON.parse(raw);
+  check(body?.format===VERSION&&sha256===await digest(JSON.stringify(body)),
+    'Receipt format or checksum mismatch. Keep your original.');
+  const obs=body.observation;
+  check(identity(obs.id)===obs.id&&Array.isArray(obs.rows)&&Array.isArray(body.results)
+    &&Array.isArray(body.sources),'Malformed receipt.');
+  return body;
+}
+const el=id=>document.getElementById(id);
+function add(tag,parent,value) {
+  const node=document.createElement(tag);
+  node.textContent=value;
+  parent.appendChild(node);
+  return node;
+}
+function group(title,lines,open=false) {
+  if(!lines.length) return;
+  const box=add('details',el('details'),'');
+  box.open=open;
+  add('summary',box,title+' · '+lines.length);
+  const list=add('ul',box,'');
+  for(const line of lines) add('li',list,line);
+}
+function render(body) {
+  const {observation:o,results,sources}=body;
+  const head=el('overview');
+  head.replaceChildren(); el('details').replaceChildren();
+  add('p',head,body.purpose);
+  add('small',head,'Review '+body.date+' · '+o.id+' · '+body.mode);
+  add('small',head,'ORCID input read '+o.readAt+' · '+o.location);
+  add('p',head,(o.groups==null?'BibTeX export':o.groups+' public groups')+' · '+o.rows.length+
+      ' entries compared with '+results.length+' bibliography entries.');
+  const categories=['Review','Correspondence','No match observed'];
+  add('p',head,categories.map(c=>c+' '+results.filter(r=>r.status===c).length).join(' · '));
+  add('small',head,'Correspondence describes metadata. Authorship, influence and support for a claim require separate examination. Absence here cannot establish deletion.');
+  const held=sources.reduce((n,s)=>n+s.held.length,0)+(o.held?.length||0);
+  if(held) add('p',head,'Partial comparison · '+held+' malformed entries held outside the totals.');
+  group('Changes since earlier review',body.changes,true);
+  group('Input notes',body.warnings,true);
+  for(const category of categories) {
+    group(category,results.filter(r=>r.status===category).map(r=>
+      [r.title||'(untitled)',r.year,r.file,r.key,...r.flags,...r.matches.map(m=>m.basis+' → '+m.key)].filter(Boolean).join(' · ')));
+  }
+  const used=new Set(results.flatMap(r=>r.matches.map(m=>m.key)));
+  group('ORCID entries without a candidate',o.rows.filter(w=>!used.has(w.key)).map(w=>w.title+' · '+w.key));
+  group('Source details',sources.map(s=>s.label+' · '+s.rows.length+' entries · SHA-256 '+s.sha256)
+    .concat(['ORCID input · SHA-256 '+o.sha256],o.rows.map(w=>[w.key,w.title,w.year,w.doi,w.source||w.author].filter(Boolean).join(' · '))));
+  el('report').hidden=false;
+}
+const files=[];
+let current=null, previous=null;
+function clearReport() { current=null; el('report').hidden=true; el('status').textContent=''; }
+function fail(e) {clearReport(); el('status').textContent='Review paused. '+e.message+' No saved receipt was changed.';}
+function busy(on) {
+  document.querySelectorAll('input,select,button').forEach(node=>node.disabled=on);
+  el('identity').disabled=on||el('mode').value==='prior';
+}
+function showFiles() {
+  el('selected').replaceChildren();
+  files.forEach((f,i)=>add('li',el('selected'),(i+1)+' · '+f.name+' · '+f.size+' bytes'));
+  el('clear').hidden=!files.length;
+}
+function decode(bytes) {return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}
+async function read(file) {
+  check(file&&file.size>0&&file.size<=limit,'Select a nonempty input up to 8 MiB.');
+  return file.arrayBuffer();
+}
+async function observation(mode) {
+  if(mode==='prior') {
+    check(previous,'Select an earlier receipt first.');
+    return previous.observation;
+  }
+  const input=el('identity').value.trim();
+  let bytes,location,format;
+  if(mode==='live') {
+    location=endpoint(input); format='json';
+    try {
+      const response=await fetch(location,{headers:{Accept:'application/json'},credentials:'omit',
+        cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(20000)});
+      check(response.ok,'HTTP '+response.status);
+      bytes=await response.arrayBuffer();
+      check(bytes.byteLength<=limit,'Response exceeds 8 MiB');
+    } catch(e) {throw new Error('Public ORCID request unavailable ('+e.message+'). Choose a saved export or reuse a receipt offline.');}
+  } else {
+    const f=el('works').files[0];
+    bytes=await read(f); location=f.name; format=/\.bib$/i.test(location)?'bib':'json';
+  }
+  const raw=decode(bytes);
+  const data=format==='bib'?{id:identity(input),...bibliography(raw)}:publicWorks(JSON.parse(raw),input);
+  return {...data,format,location,readAt:new Date().toISOString(),sha256:await digest(bytes)};
+}
+async function run() {
+  clearReport(); busy(true);
+  try {
+    const reuse=el('reuse').checked&&!!previous;
+    check(reuse||files.length,'Choose at least one research bibliography.');
+    const purpose=el('question').value.trim();
+    check(purpose,'Record the purpose of this comparison.');
+    const sources=reuse?previous.sources:[];
+    for(const f of reuse?[]:files) {
+      const bytes=await read(f);
+      const sha256=await digest(bytes);
+      check(!sources.some(s=>s.sha256===sha256),'Identical bibliography selected twice. Clear selection and add each distinct file once.');
+      sources.push({label:(sources.length+1)+' · '+f.name,sha256,...bibliography(decode(bytes))});
+    }
+    const mode=el('mode').value;
+    el('status').textContent='Reading selected works…';
+    check(sources.reduce((n,s)=>n+s.rows.length,0)<=5000,'Review up to 5,000 bibliography entries at a time.');
+    const obs=await observation(mode);
+    check(obs.rows.length*sources.reduce((n,s)=>n+s.rows.length,0)<=2000000,'Select fewer references for this device.');
+    const body={bibliographyMode:reuse?'receipt':'files',format:VERSION,date:new Date().toISOString(),purpose,mode,
+      previous:previous?await digest(JSON.stringify(previous)):null,
+      sources,observation:obs,results:compare(sources,obs),changes:[],
+      warnings:sources.flatMap(s=>s.warnings.map(w=>s.label+' · '+w)).concat(obs.warnings||[])};
+    if(reuse) body.warnings.push('Saved bibliography entries reused without checking the original files.');
+    if(!obs.rows.length) body.warnings.push('No public works observed. Check visibility and record identity.');
+    if(obs.format==='bib') body.warnings.push('Export scope and ORCID iD supplied by the reviewer. Grouping and provenance may be incomplete.');
+    if(mode==='prior') body.warnings.push('Earlier observation reused. No live lookup.');
+    if(previous) body.changes=changes(previous,body);
+    current=await seal(body);
+    check(new Blob([JSON.stringify(current)]).size<=limit*4,'Receipt too large. Select fewer files.');
+    render(body);
+    el('status').textContent='Review ready. Save this receipt for the next encounter.';
+  } catch(e) {fail(e);} finally {busy(false);}
+}
+el('prior').onchange=async()=>{
+  el('again').hidden=true; el('reuse').checked=false; el('newfiles').hidden=false;
+  previous=null; clearReport(); el('restore').hidden=true;
+  const f=el('prior').files[0]; if(!f) return;
+  busy(true);
+  try {
+    check(f.size<=limit*4,'Receipt exceeds 32 MiB.');
+    const body=await recover(decode(await f.arrayBuffer()));
+    render(body); el('again').hidden=false; previous=body; current=await seal(body);
+    el('identity').value=body.observation.id; el('question').value=body.purpose;
+    el('restore').textContent='Recovered '+body.date+' · '+body.results.length+' entries. See the saved review below.';
+    el('restore').hidden=false;
+  } catch(e){fail(e); el('prior').value='';} finally {busy(false);}
+};
+el('reuse').onchange=()=>{clearReport();el('newfiles').hidden=el('reuse').checked;};
+el('bib').onchange=()=>{
+  clearReport(); files.push(...el('bib').files); el('bib').value=''; showFiles();
+};
+el('clear').onclick=()=>{files.length=0; showFiles(); clearReport();};
+el('mode').onchange=()=>{
+  clearReport(); const mode=el('mode').value;
+  el('offline').hidden=mode!=='file'; el('online').hidden=mode!=='live';
+  el('identity').disabled=mode==='prior';
+  el('run').textContent=mode==='live'?'Read ORCID and compare':'Compare records';
+};
+for(const id of ['works','identity','question']) el(id).oninput=clearReport;
+el('run').onclick=run;
+el('save').onclick=()=>{
+  if(!current) return;
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([JSON.stringify(current)],{type:'application/json'}));
+  link.download='inquisitio-'+current.body.date.replace(/[:.]/g,'-')+'.json';
+  link.click(); setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+};
+</script>
+</html>
